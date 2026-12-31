@@ -2,13 +2,18 @@
 # Copyright (c) 2024-2026 Antoine COLLET
 
 import logging
+import warnings
 from typing import Callable, Optional, Tuple
 
 import numpy as np
 import pytest
+from lbfgsb.backend import get_numpy_backend
 from lbfgsb.base import get_bounds, is_any_inf
 from lbfgsb.dcsrch import DcsrchState, dcsrch
 from lbfgsb.linesearch import (
+    _start_kernel,
+    _start_numpy,
+    get_trial_point,
     line_search,
     max_allowed_steplength,
 )
@@ -227,3 +232,103 @@ def test_standalone_linesearch_unbounded() -> None:
     )
     assert alpha is not None
     assert f_new < f_old
+
+
+def test_linesearch_non_finite_inputs() -> None:
+    """Non-finite inputs return 0.0 max step and None from line_search."""
+    x = np.array([1.0, np.nan])
+    d = np.array([-1.0, -1.0])
+    lb = np.array([-5.0, -5.0])
+    ub = np.array([5.0, 5.0])
+    np.testing.assert_equal(max_allowed_steplength(x, d, lb, ub, 10.0, 1), 0.0)
+
+    sf = ScalarFunction(obj_func, np.array([1.0, 1.0]), obj_grad, None, (lb, ub))
+    np.testing.assert_equal(
+        line_search(
+            x0=x,
+            f0=1.0,
+            g0=np.array([2.0, 2.0]),
+            d=d,
+            lb=lb,
+            ub=ub,
+            above_iter=1,
+            max_steplength_user=10.0,
+            is_boxed=True,
+            sf=sf,
+        ),
+        None,
+    )
+
+
+def test_linesearch_start_numpy_parity() -> None:
+    """Verify _start_numpy matches _start_kernel on finite and edge inputs."""
+    nx = get_numpy_backend()
+    x = np.array([1.0, 2.0, -0.5, 3.0])
+    g = np.array([0.5, -1.5, 2.0, -0.25])
+    d = np.array([1.0, -2.0, 0.0, 0.5])
+    lb = np.array([-np.inf, 0.0, -1.0, 3.1])  # last coordinate slightly outside lb
+    ub = np.array([3.5, 5.0, 1.0, 2.9])
+
+    got = _start_numpy(x, g, d, lb, ub, need_room=True)
+    ref = nx.unpack(nx.call(_start_kernel, x, g, d, lb, ub), (), (), (), (), (), ())
+    np.testing.assert_equal(got[0], bool(ref[0]))
+    np.testing.assert_allclose(got[1:], ref[1:], rtol=1e-14, atol=1e-14)
+
+    # need_room=False skips bound distance and returns room=inf
+    got_no_room = _start_numpy(x, g, d, lb, ub, need_room=False)
+    np.testing.assert_equal(got_no_room[0], True)
+    np.testing.assert_equal(got_no_room[1], np.inf)
+    np.testing.assert_allclose(got_no_room[2:], ref[2:], rtol=1e-14, atol=1e-14)
+
+    # Empty vector handling
+    empty = np.array([], dtype=np.float64)
+    got_empty = _start_numpy(empty, empty, empty, empty, empty, need_room=True)
+    np.testing.assert_equal(got_empty, (True, np.inf, 0.0, 0.0, 0.0, 0.0))
+
+
+def test_linesearch_extreme_scale_no_runtime_warning() -> None:
+    """Verify extreme-scale line-search helpers emit zero RuntimeWarnings."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # Elementwise room_arr -= x subtract overflow and room_arr / d divide overflow
+        # plus np.dot(g, d) and np.dot(d, d) overflow
+        x = np.array([-1e308, 0.0])
+        g = np.array([1e200, 1e200])
+        d = np.array([1e-300, -1e200])
+        lb = np.array([-1e308, -1e308])
+        ub = np.array([1e308, 1e308])
+        is_finite, room, dphi0, dd, max_x, max_d = _start_numpy(
+            x, g, d, lb, ub, need_room=True
+        )
+        np.testing.assert_equal(is_finite, True)
+        np.testing.assert_equal(bool(np.isinf(dphi0)), True)
+        np.testing.assert_equal(bool(np.isinf(dd)), True)
+        np.testing.assert_equal(max_x, 1e308)
+        np.testing.assert_equal(max_d, 1e200)
+        np.testing.assert_equal(bool(np.isfinite(room) or np.isinf(room)), True)
+
+        # max_allowed_steplength and line_search on overflow-inducing inputs
+        stp_max = max_allowed_steplength(x, d, lb, ub, 1e308, 1)
+        np.testing.assert_equal(bool(stp_max >= 0.0), True)
+
+        sf = ScalarFunction(obj_func, np.array([1.0, 1.0]), obj_grad, None, (lb, ub))
+        res = line_search(
+            x0=x,
+            f0=1.0,
+            g0=g,
+            d=d,
+            lb=lb,
+            ub=ub,
+            above_iter=1,
+            max_steplength_user=1e308,
+            is_boxed=True,
+            sf=sf,
+        )
+        np.testing.assert_equal(res, None)
+
+        # Generic nx.call trial point on overflow-inducing step
+        trial = get_trial_point(x, 1e200, d, lb, ub)
+        np.testing.assert_equal(trial.shape, (2,))
+
+    np.testing.assert_equal(len(caught), 0)

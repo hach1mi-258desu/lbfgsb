@@ -88,7 +88,7 @@ class LBFGSB_MATRICES:
         """
         if n < 1:
             raise ValueError("n must be an integer > 0.")
-        zeros: Any = np.zeros((n, 1))
+        zeros: Any = np.zeros((n, 1), order="F")
         self.S: Any = (
             zeros if like is None else get_backend(like).from_numpy(zeros, like)
         )
@@ -270,6 +270,63 @@ def _gram_kernel(nx: Backend, S: Array, Y: Array) -> Any:
     return nx.pack(S, nx.tdot(S, S), nx.tdot(S, Y), nx.tdot(Y, Y))
 
 
+def _update_lbfgs_matrices_numpy(
+    X: Deque[Array],
+    G: Deque[Array],
+    m: int,
+    n: int,
+    mats: LBFGSB_MATRICES,
+    is_force_update: bool,
+) -> None:
+    """Update F-contiguous correction and Gram matrices on NumPy."""
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        if is_force_update or not mats.use_factor:
+            # Store S and Y column-major (Fortran order) so tall-skinny BLAS
+            # matrix-vector products (S.T @ v, S @ v) operate on contiguous columns.
+            S = np.empty((n, m), dtype=np.float64, order="F")
+            Y = np.empty((n, m), dtype=np.float64, order="F")
+            for i in range(m):
+                S[:, i] = X[i + 1] - X[i]
+                Y[:, i] = G[i + 1] - G[i]
+            mats.S, mats.Y = S, Y
+            if m == 1:
+                s0, y0 = S[:, 0], Y[:, 0]
+                mats.STS = np.array([[float(np.dot(s0, s0))]])
+                mats.STY = np.array([[float(np.dot(s0, y0))]])
+                mats.YTY = np.array([[float(np.dot(y0, y0))]])
+            else:
+                mats.STS = S.T @ S
+                mats.STY = S.T @ Y
+                mats.YTY = Y.T @ Y
+        else:
+            # The oldest pair is dropped if the memory is full
+            k = mats.S.shape[1] + 1 - m
+            S = np.empty((n, m), dtype=np.float64, order="F")
+            Y = np.empty((n, m), dtype=np.float64, order="F")
+            if m > 1:
+                S[:, :-1] = mats.S[:, k:]
+                Y[:, :-1] = mats.Y[:, k:]
+            s = X[-1] - X[-2]
+            y = G[-1] - G[-2]
+            S[:, -1] = s
+            Y[:, -1] = y
+            mats.S, mats.Y = S, Y
+            sTS = S.T @ s
+            sTY = Y.T @ s
+            yTS = S.T @ y
+            yTY = Y.T @ y
+            for name, row, col in (
+                ("STS", sTS, sTS),
+                ("STY", sTY, yTS),
+                ("YTY", yTY, yTY),
+            ):
+                new = np.empty((m, m))
+                new[:-1, :-1] = getattr(mats, name)[k:, k:]
+                new[-1, :] = row
+                new[:, -1] = col
+                setattr(mats, name, new)
+
+
 def update_lbfgs_matrices(
     xk: Array,
     gk: Array,
@@ -353,7 +410,9 @@ def update_lbfgs_matrices(
     # (or outer product) form to define the limited-memory matrix Bk in terms of
     # the n x m correction matrices
     nx = get_backend(xk)
-    if is_force_update or not mats.use_factor:
+    if nx.is_numpy:
+        _update_lbfgs_matrices_numpy(X, G, m, xk.shape[0], mats, is_force_update)
+    elif is_force_update or not mats.use_factor:
         mats.S = nx.concatenate([(X[i + 1] - X[i])[:, None] for i in range(m)], axis=1)
         mats.Y = nx.concatenate([(G[i + 1] - G[i])[:, None] for i in range(m)], axis=1)
         mats.STS, mats.STY, mats.YTY = nx.unpack(
@@ -385,7 +444,8 @@ def update_lbfgs_matrices(
             new[:, -1] = col
             setattr(mats, name, new)
 
-    mats.theta = float(mats.YTY[-1, -1] / mats.STY[-1, -1])
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        mats.theta = float(mats.YTY[-1, -1] / mats.STY[-1, -1])
 
     # To avoid forming the limited-memory iteration matrix Bk and allow fast
     # matrix vector products, we represent it as eq. (3.2) [1].

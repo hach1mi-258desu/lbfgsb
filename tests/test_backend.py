@@ -175,6 +175,53 @@ def test_operations(lib: Library) -> None:
     np.testing.assert_array_equal(M_host, M_np)
 
 
+def test_numpy_pack_unpack_and_array_equal_edge_cases() -> None:
+    """Verify tuple fast-path, regrouping, raw-array fallback, and array_equal."""
+    nx = backend_module.get_numpy_backend()
+    v1 = np.array([1.0, 2.0])
+    v2 = np.array([3.0, 4.0])
+
+    # Prefix unpack with 0-d numpy array and scalar
+    packed_prefix = nx.pack(v1, np.array(5.0), True, v1)
+    s0, s1 = nx.unpack(packed_prefix, (), ())
+    np.testing.assert_equal((s0, s1), (5.0, 1.0))
+
+    # Regrouped shapes: two (2,) vectors unpacked as one (4,) vector
+    packed_pair = nx.pack(v1, v1, v2)
+    (combined,) = nx.unpack(packed_pair, (4,))
+    np.testing.assert_array_equal(combined, [1.0, 2.0, 3.0, 4.0])
+
+    # 1-element 1-D array unpacked as scalar falls back to flattening
+    (scalar_from_1d,) = nx.unpack(nx.pack(v1, np.array([6.0])), ())
+    np.testing.assert_equal(scalar_from_1d, 6.0)
+
+    # Returned array is an independent copy (mutating does not alias input)
+    (v1_copy,) = nx.unpack(nx.pack(v1, v1), (2,))
+    v1_copy[0] = -99.0
+    np.testing.assert_equal(v1[0], 1.0)
+
+    # Raw 1-D ndarray fallback
+    raw = np.array([7.0, 8.0, 9.0])
+    s, arr = nx.unpack(raw, (), (2,))
+    np.testing.assert_equal(s, 7.0)
+    np.testing.assert_array_equal(arr, [8.0, 9.0])
+
+    # array_equal fast checks
+    np.testing.assert_equal(nx.array_equal(v1, v1), True)
+    np.testing.assert_equal(nx.array_equal(v1, v1.copy()), True)
+    np.testing.assert_equal(nx.array_equal(v1, v2), False)  # differs at index 0
+    np.testing.assert_equal(
+        nx.array_equal(v1, np.array([1.0, 9.0])), False
+    )  # differs after index 0
+    np.testing.assert_equal(
+        nx.array_equal(v1, np.array([1.0])), False
+    )  # differs in shape
+    nan_arr = np.array([np.nan, 1.0])
+    np.testing.assert_equal(nx.array_equal(nan_arr, nan_arr.copy()), False)
+    empty = np.array([], dtype=np.float64)
+    np.testing.assert_equal(nx.array_equal(empty, empty.copy()), True)
+
+
 def test_projected_gradient_norm(lib: Library) -> None:
     x, grad, lb, ub = (
         lib.asarray(np.array(a))

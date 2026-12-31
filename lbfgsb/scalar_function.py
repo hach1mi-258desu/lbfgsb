@@ -26,6 +26,7 @@ JacOption = Optional[Union[Gradient, bool, FDMethod]]
 GradOption = Union[Gradient, FDMethod]
 
 FiniteDiffBounds = Tuple[Any, Any]
+_EMPTY: Any = object()
 
 
 def _as_scalar_for_numdiff(value: Any) -> Union[float, complex]:
@@ -73,6 +74,16 @@ def _as_gradient(value: Any, nx: Backend, like: Any) -> Any:
 def _is_fd_method(value: object) -> bool:
     """Return whether value is a supported finite-difference method."""
     return isinstance(value, str) and value in FD_METHODS
+
+
+def _to_scalar(convert: Callable[[Any], Any], value: Any) -> Any:
+    """Convert an objective output to a scalar, normalizing conversion errors."""
+    try:
+        return convert(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            "The user-provided objective function must return a scalar value."
+        ) from e
 
 
 class MemoizedObjectiveAndGradient:
@@ -172,6 +183,7 @@ class ScalarFunction:
         finite_diff_rel_step: Optional[ArrayLike],
         finite_diff_bounds: FiniteDiffBounds,
         epsilon: Optional[ArrayLike] = None,
+        _fun_and_grad: Optional[ObjectiveAndGradient] = None,
     ) -> None:
         if not callable(grad) and not _is_fd_method(grad):
             raise ValueError(f"`grad` must be either callable or one of {FD_METHODS}.")
@@ -183,7 +195,7 @@ class ScalarFunction:
             x0 = np.asarray(x0, dtype=np.float64)
         self._nx: Backend = nx
 
-        self.x: Any = nx.as_float_vector(x0)
+        self.x: Any = nx.copy(nx.as_float_vector(x0))
         self.n: int = self.x.shape[0]
 
         self.nfev: int = 0
@@ -196,23 +208,25 @@ class ScalarFunction:
 
         self.f: float = float("inf")
         self.g: Any = nx.zeros_like(self.x)
+        self._pending_f: Any = _EMPTY
+        self._pending_g: Any = _EMPTY
+
+        self._update_fun_impl: Callable[[], None]
+        self._update_grad_impl: Callable[[], None]
+        if _fun_and_grad is not None:
+            self._update_fun_impl, self._update_grad_impl = (
+                self._build_combined_updaters(_fun_and_grad)
+            )
+            return
 
         def fun_wrapped(x: Array) -> Any:
             self.nfev += 1
             return fun(nx.copy(x))
 
-        def to_scalar(convert: Callable[[Any], Any], value: Any) -> Any:
-            try:
-                return convert(value)
-            except (TypeError, ValueError) as e:
-                raise ValueError(
-                    "The user-provided objective function must return a scalar value."
-                ) from e
-
         def update_fun() -> None:
-            self.f = to_scalar(_as_real_float, fun_wrapped(self.x))
+            self.f = _to_scalar(_as_real_float, fun_wrapped(self.x))
 
-        self._update_fun_impl: Callable[[], None] = update_fun
+        self._update_fun_impl = update_fun
 
         if callable(grad):
             grad_callable = grad
@@ -221,40 +235,81 @@ class ScalarFunction:
                 self.ngev += 1
                 self.g = _as_gradient(grad_callable(nx.copy(self.x)), nx, self.x)
 
+            self._update_grad_impl = update_grad
         else:
-            finite_diff_options: Dict[str, Any] = {
-                "method": grad,
-                "rel_step": finite_diff_rel_step,
-                "abs_step": epsilon,
-                "bounds": self._bounds_to_host(finite_diff_bounds),
-            }
-            if not nx.is_numpy and grad == "cs":
-                raise ValueError(
-                    "The complex-step scheme 'cs' is only available with NumPy arrays."
-                )
-            eps = nx.eps(self.x)
-            if eps > 1e-10 and finite_diff_rel_step is None:
-                # The default steps are meant for double precision
-                order = 3 if grad == "3-point" else 2
-                finite_diff_options["rel_step"] = eps ** (1.0 / order)
-                finite_diff_options["abs_step"] = None
+            self._update_grad_impl = self._build_fd_grad_updater(
+                fun_wrapped,
+                grad,
+                finite_diff_rel_step,
+                finite_diff_bounds,
+                epsilon,
+            )
 
-            def fun_for_numdiff(x: NDArrayFloat) -> Union[float, complex]:
-                x_nx = x if nx.is_numpy else nx.from_numpy(x, self.x)
-                return to_scalar(_as_scalar_for_numdiff, fun_wrapped(x_nx))
+    def _build_combined_updaters(
+        self, combined_fun: ObjectiveAndGradient
+    ) -> Tuple[Callable[[], None], Callable[[], None]]:
+        """Build paired value and gradient updaters for ``jac=True`` callables."""
+        nx = self._nx
 
-            def update_grad() -> None:
-                self._update_fun()
-                self.ngev += 1
-                g = approx_derivative(
-                    fun_for_numdiff,
-                    to_host(self.x),
-                    f0=self.f,
-                    **finite_diff_options,
-                )
-                self.g = nx.from_numpy(np.atleast_1d(g), self.x)
+        def update_fun() -> None:
+            self.nfev += 1
+            if self._pending_f is _EMPTY:
+                self._pending_f, self._pending_g = combined_fun(nx.copy(self.x))
+            self.f = _to_scalar(_as_real_float, self._pending_f)
+            self._pending_f = _EMPTY
 
-        self._update_grad_impl: Callable[[], None] = update_grad
+        def update_grad() -> None:
+            self.ngev += 1
+            if self._pending_g is _EMPTY:
+                self._pending_f, self._pending_g = combined_fun(nx.copy(self.x))
+            self.g = _as_gradient(self._pending_g, nx, self.x)
+            self._pending_g = _EMPTY
+
+        return update_fun, update_grad
+
+    def _build_fd_grad_updater(
+        self,
+        fun_wrapped: Callable[[Array], Any],
+        grad: FDMethod,
+        finite_diff_rel_step: Optional[ArrayLike],
+        finite_diff_bounds: FiniteDiffBounds,
+        epsilon: Optional[ArrayLike],
+    ) -> Callable[[], None]:
+        """Build a finite-difference gradient updater."""
+        nx = self._nx
+        finite_diff_options: Dict[str, Any] = {
+            "method": grad,
+            "rel_step": finite_diff_rel_step,
+            "abs_step": epsilon,
+            "bounds": self._bounds_to_host(finite_diff_bounds),
+        }
+        if not nx.is_numpy and grad == "cs":
+            raise ValueError(
+                "The complex-step scheme 'cs' is only available with NumPy arrays."
+            )
+        eps = nx.eps(self.x)
+        if eps > 1e-10 and finite_diff_rel_step is None:
+            # The default steps are meant for double precision
+            order = 3 if grad == "3-point" else 2
+            finite_diff_options["rel_step"] = eps ** (1.0 / order)
+            finite_diff_options["abs_step"] = None
+
+        def fun_for_numdiff(x: NDArrayFloat) -> Union[float, complex]:
+            x_nx = x if nx.is_numpy else nx.from_numpy(x, self.x)
+            return _to_scalar(_as_scalar_for_numdiff, fun_wrapped(x_nx))
+
+        def update_grad() -> None:
+            self._update_fun()
+            self.ngev += 1
+            g = approx_derivative(
+                fun_for_numdiff,
+                to_host(self.x),
+                f0=self.f,
+                **finite_diff_options,
+            )
+            self.g = nx.from_numpy(np.atleast_1d(g), self.x)
+
+        return update_grad
 
     @staticmethod
     def _bounds_to_host(bounds: Any) -> Any:
@@ -270,10 +325,12 @@ class ScalarFunction:
 
     def update_x(self, x: Array) -> None:
         """Update the current point and invalidate cached values."""
-        self.x = self._nx.as_float_vector(x)
+        self.x = self._nx.copy(self._nx.as_float_vector(x))
         self.f_updated = False
         self.g_updated = False
         self.H_updated = False
+        self._pending_f = _EMPTY
+        self._pending_g = _EMPTY
 
     def _update_fun(self) -> None:
         if not self.f_updated:
@@ -295,14 +352,14 @@ class ScalarFunction:
         """Return the gradient at ``x``."""
         self._set_x(x)
         self._update_grad()
-        return self.g
+        return self._nx.copy(self.g)
 
     def fun_and_grad(self, x: Array) -> Tuple[float, Any]:
         """Return both the objective value and gradient at ``x``."""
         self._set_x(x)
         self._update_fun()
         self._update_grad()
-        return self.f, self.g
+        return self.f, self._nx.copy(self.g)
 
 
 def prepare_scalar_function(
@@ -366,11 +423,12 @@ def prepare_scalar_function(
     """
     scalar_fun: Objective
     grad: GradOption
+    fun_and_grad_fn: Optional[ObjectiveAndGradient] = None
 
     if jac is True:
-        memoized = MemoizedObjectiveAndGradient(cast(ObjectiveAndGradient, fun))
-        scalar_fun = memoized.fun
-        grad = memoized.grad
+        fun_and_grad_fn = cast(ObjectiveAndGradient, fun)
+        scalar_fun = cast(Objective, fun)
+        grad = cast(Gradient, fun)
 
     elif jac is False or jac is None:
         scalar_fun = cast(Objective, fun)
@@ -401,4 +459,5 @@ def prepare_scalar_function(
         finite_diff_rel_step,
         bounds,
         epsilon=epsilon,
+        _fun_and_grad=fun_and_grad_fn,
     )

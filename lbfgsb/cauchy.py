@@ -59,7 +59,7 @@ Computers & Graphics, 40, pp. 1-9.
 """
 
 import logging
-from typing import Any, Optional, Tuple
+from typing import Any, Iterator, Optional, Tuple
 
 import numpy as np
 from typing_extensions import Literal
@@ -73,6 +73,12 @@ CauchyMethod = Literal["exact", "approx"]
 # Number of breakpoints examined at once: first block, and growth factor
 _FIRST_BLOCK_SIZE = 1024
 _BLOCK_GROWTH = 8
+# Cache-friendly block parameters for the NumPy CPU fast path
+_NUMPY_FIRST_BLOCK_SIZE = 256
+_NUMPY_BLOCK_GROWTH = 8
+_NUMPY_MAX_PART_PASSES = 3
+_NUMPY_SORT_THRESHOLD = 1024
+_NUMPY_SORT_CHUNK_SIZE = 2048
 
 
 def display_start_point(
@@ -216,6 +222,265 @@ def _last_kernel(nx: Backend, d: Array, t: Array, Y: Array, S: Array, theta: flo
     """Return F and p for the unbounded interval, after all breakpoints."""
     d = nx.where(nx.isfinite(t), 0.0, d)
     return nx.pack(d, nx.dot(d, d), nx.tdot(Y, d), theta * nx.tdot(S, d))
+
+
+def _point_numpy(
+    x: NDArrayFloat,
+    d: NDArrayFloat,
+    lb: NDArrayFloat,
+    ub: NDArrayFloat,
+    t: NDArrayFloat,
+    t_cp: float,
+) -> NDArrayFloat:
+    """Return P(x - t_cp * grad) on NumPy with minimal temporary allocations."""
+    x_cp = x + t_cp * d
+    np.clip(x_cp, lb, ub, out=x_cp)
+    hit = t <= t_cp
+    if hit.any():
+        x_cp[hit] = np.where(d[hit] > 0.0, ub[hit], lb[hit])
+    fixed = d == 0.0
+    if fixed.any():
+        x_cp[fixed] = x[fixed]
+    return x_cp
+
+
+def _cauchy_separable_numpy(
+    x: NDArrayFloat,
+    d: NDArrayFloat,
+    lb: NDArrayFloat,
+    ub: NDArrayFloat,
+    t: NDArrayFloat,
+    mats: LBFGSB_MATRICES,
+    f2_min: float,
+) -> Optional[Tuple[NDArrayFloat, NDArrayFloat]]:
+    """Compute the exact O(n) GCP when M = 0 and curvature stays above f2_min."""
+    t_star = 1.0 / mats.theta
+    rem = (d != 0.0) & (t >= t_star)
+    F_star = float(np.dot(d[rem], d[rem])) if rem.any() else 0.0
+    if mats.theta * F_star <= f2_min:
+        return None
+    x_cp = _point_numpy(x, d, lb, ub, t, t_star)
+    dx = x_cp - x
+    m = mats.S.shape[1]
+    c_out = np.empty(2 * m, dtype=np.float64)
+    c_out[:m] = mats.Y.T @ dx
+    c_out[m:] = mats.theta * (mats.S.T @ dx)
+    return x_cp, c_out
+
+
+def _iter_breakpoint_blocks_numpy(
+    finite_idx: np.ndarray,
+    finite_t: NDArrayFloat,
+) -> Iterator[Tuple[np.ndarray, NDArrayFloat]]:
+    """Yield sorted index and breakpoint blocks with bounded argpartition passes."""
+    rem_idx = finite_idx
+    rem_t = finite_t
+    if rem_idx.size == 0:
+        return
+    size = min(_FIRST_BLOCK_SIZE, _NUMPY_FIRST_BLOCK_SIZE)
+    growth = min(_BLOCK_GROWTH, _NUMPY_BLOCK_GROWTH)
+
+    for _ in range(_NUMPY_MAX_PART_PASSES):
+        rem_n = rem_idx.size
+        if size >= rem_n // 2 or rem_n <= _NUMPY_SORT_THRESHOLD:
+            break
+        part = np.argpartition(rem_t, size - 1)
+        head = part[:size]
+        head_t = rem_t[head]
+        sub_ord = np.argsort(head_t)
+        yield rem_idx[head[sub_ord]], head_t[sub_ord]
+        tail = part[size:]
+        rem_idx = rem_idx[tail]
+        rem_t = rem_t[tail]
+        size *= growth
+
+    ord_rem = np.argsort(rem_t)
+    sorted_idx = rem_idx[ord_rem]
+    sorted_t = rem_t[ord_rem]
+    chunk = min(size, _NUMPY_SORT_CHUNK_SIZE)
+    pos = 0
+    while pos < sorted_idx.size:
+        yield sorted_idx[pos : pos + chunk], sorted_t[pos : pos + chunk]
+        pos += chunk
+        chunk = min(chunk * growth, _NUMPY_SORT_CHUNK_SIZE)
+
+
+def _cauchy_scan_blocks_numpy(
+    grad: NDArrayFloat,
+    t: NDArrayFloat,
+    mats: LBFGSB_MATRICES,
+    F: float,
+    p: NDArrayFloat,
+    c: NDArrayFloat,
+    f2_min: float,
+    iprint: int,
+    logger: Optional[logging.Logger],
+) -> Tuple[bool, float, NDArrayFloat]:
+    """Scan finite breakpoints in growing sorted blocks for the GCP."""
+    m = mats.S.shape[1]
+    m2 = 2 * m
+    t_cp = 0.0
+    finite_idx = np.flatnonzero(np.isfinite(t))
+    if finite_idx.size == 0:
+        return False, t_cp, c
+
+    M = mats.M if mats.use_factor else np.zeros((m2, m2))
+    for blk_idx, blk_t in _iter_breakpoint_blocks_numpy(finite_idx, t[finite_idx]):
+        k = blk_idx.size
+        g = grad[blk_idx]
+        gW = np.empty((k, m2), dtype=np.float64)
+        np.multiply(mats.Y[blk_idx], g[:, None], out=gW[:, :m])
+        np.multiply(mats.S[blk_idx], (mats.theta * g)[:, None], out=gW[:, m:])
+
+        F_arr = np.empty(k + 1, dtype=np.float64)
+        F_arr[0] = F
+        np.cumsum(g * g, out=F_arr[1:])
+        F_arr[1:] = F - F_arr[1:]
+        F_start = F_arr[:-1]
+
+        p_arr = np.empty((k + 1, m2), dtype=np.float64)
+        p_arr[0] = p
+        np.cumsum(gW, axis=0, out=p_arr[1:])
+        p_arr[1:] += p
+        p_start = p_arr[:-1]
+
+        t_arr = np.empty(k + 1, dtype=np.float64)
+        t_arr[0] = t_cp
+        t_arr[1:] = blk_t
+        t_start = t_arr[:-1]
+        dt = blk_t - t_start
+
+        c_arr = np.empty((k + 1, m2), dtype=np.float64)
+        c_arr[0] = c
+        np.cumsum(dt[:, None] * p_start, axis=0, out=c_arr[1:])
+        c_arr[1:] += c
+        c_start = c_arr[:-1]
+
+        pM = p_start @ M
+        f_prime = (mats.theta * t_start - 1.0) * F_start - np.sum(pM * c_start, axis=1)
+        f_second_blk = mats.theta * F_start - np.sum(pM * p_start, axis=1)
+        f_second_blk = np.where(f_second_blk > f2_min, f_second_blk, f2_min)
+        dt_min_blk = -f_prime / f_second_blk
+
+        is_gcp = (dt > 0.0) & (dt_min_blk < dt)
+        if is_gcp.any():
+            j = int(np.argmax(is_gcp))
+            dt_min_val = max(float(dt_min_blk[j]), 0.0)
+            if iprint >= 99 and logger is not None:
+                logger.info("GCP found in this segment")
+                logger.info(f"Distance to the stationary point =  {dt_min_val}")
+            return (
+                True,
+                float(t_start[j]) + dt_min_val,
+                c_start[j] + dt_min_val * p_start[j],
+            )
+
+        F = float(F_arr[-1])
+        t_cp = float(blk_t[-1])
+        p = p_arr[-1]
+        c = c_arr[-1]
+
+    return False, t_cp, c
+
+
+def _cauchy_unbounded_numpy(
+    d: NDArrayFloat,
+    t: NDArrayFloat,
+    mats: LBFGSB_MATRICES,
+    t_cp: float,
+    c: NDArrayFloat,
+    f2_min: float,
+) -> Tuple[float, NDArrayFloat]:
+    """Advance along unbounded moving coordinates after all finite breakpoints."""
+    unbounded = (~np.isfinite(t)) & (d != 0.0)
+    if not unbounded.any():
+        return t_cp, c
+    d_u = np.where(unbounded, d, 0.0)
+    F = float(np.dot(d_u, d_u))
+    if F <= 0.0:
+        return t_cp, c
+    m = mats.S.shape[1]
+    m2 = 2 * m
+    p = np.empty(m2, dtype=np.float64)
+    p[:m] = mats.Y.T @ d_u
+    p[m:] = mats.theta * (mats.S.T @ d_u)
+    Mp = mats.M @ p if mats.use_factor else np.zeros(m2)
+    f_prime = (mats.theta * t_cp - 1.0) * F - float(Mp @ c)
+    f_second = max(mats.theta * F - float(Mp @ p), f2_min)
+    dt_min = max(-f_prime / f_second, 0.0)
+    return t_cp + dt_min, c + dt_min * p
+
+
+def _get_cauchy_point_numpy(
+    x: NDArrayFloat,
+    grad: NDArrayFloat,
+    lb: NDArrayFloat,
+    ub: NDArrayFloat,
+    mats: LBFGSB_MATRICES,
+    method: CauchyMethod,
+    iprint: int = -1,
+    logger: Optional[logging.Logger] = None,
+) -> Tuple[NDArrayFloat, NDArrayFloat]:
+    """Compute the GCP on NumPy CPU, skipping infinite breakpoints and full sorts."""
+    x = np.asarray(x, dtype=np.float64)
+    grad = np.asarray(grad, dtype=np.float64)
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    m = mats.S.shape[1]
+    m2 = 2 * m
+    c = np.zeros(m2, dtype=np.float64)
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        neg = grad < 0.0
+        pos = grad > 0.0
+        nonzero = neg | pos
+        t = np.where(neg, ub, lb)
+        np.subtract(x, t, out=t)
+        np.divide(t, grad, out=t, where=nonzero)
+        t[~nonzero] = np.inf
+        # Variables which are already at their bound do not move
+        moving = t > 0.0
+        d = np.where(moving, -grad, 0.0)
+        t[~moving] = np.inf
+
+        dd = float(np.dot(d, d))
+        t_first = float(t.min())
+        p = np.empty(m2, dtype=np.float64)
+        p[:m] = mats.Y.T @ d
+        p[m:] = mats.theta * (mats.S.T @ d)
+
+        f_second: float = mats.theta * dd
+        if dd == 0.0 or not np.isfinite(f_second) or not np.isfinite(p).all():
+            return x.copy(), c
+
+        # This is a trick of the original FORTRAN code that prevents very low f2
+        f2_min = f_second * 1e-30
+        if mats.use_factor:
+            f_second -= float(p @ bmv(mats.invMfactors, p))
+        f_second = max(f_second, f2_min)
+        if not np.isfinite(f_second) or f_second <= 0.0:
+            return x.copy(), c
+
+        dt_min: float = dd / f_second
+        display_start_point(1, -dd, f_second, t_first, dt_min, iprint, logger)
+        if dt_min <= t_first or method == "approx":
+            t_cp = min(dt_min, t_first)
+            return _point_numpy(x, d, lb, ub, t, t_cp), t_cp * p
+
+        # Exact O(n) fast path when M = 0 (B = theta * I): the model is separable
+        # across coordinates, so whenever the remaining curvature at t* = 1 / theta
+        # stays above f2_min, the minimizer is exactly t*.
+        if not mats.use_factor and (iprint < 99 or logger is None):
+            sep = _cauchy_separable_numpy(x, d, lb, ub, t, mats, f2_min)
+            if sep is not None:
+                return sep
+
+        found, t_cp, c = _cauchy_scan_blocks_numpy(
+            grad, t, mats, dd, p, c, f2_min, iprint, logger
+        )
+        if not found:
+            t_cp, c = _cauchy_unbounded_numpy(d, t, mats, t_cp, c, f2_min)
+        return _point_numpy(x, d, lb, ub, t, t_cp), c
 
 
 def _get_cauchy_point(
@@ -377,7 +642,12 @@ def get_cauchy_point(
     if iprint >= 99 and logger is not None:
         logger.info("---------------- CAUCHY entered-------------------")
 
-    x_cp, c = _get_cauchy_point(nx, x, grad, lb, ub, mats, method, iprint, logger)
+    if nx.is_numpy:
+        x_cp, c = _get_cauchy_point_numpy(
+            x, grad, lb, ub, mats, method, iprint=iprint, logger=logger
+        )
+    else:
+        x_cp, c = _get_cauchy_point(nx, x, grad, lb, ub, mats, method, iprint, logger)
 
     if logger is not None:
         if iprint > 100:
